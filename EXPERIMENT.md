@@ -20,15 +20,19 @@ Initial compile required an explicit SocketAddr type for axum-server 0.8. Certif
 
 ## Measurements
 
-No benchmarks run yet.
+Benchmarks were deferred until the final validation stage; see the final measured evidence below.
 
 ## Remaining gaps
 
-Proxy, scheduler, resilience and final telemetry/validation follow in subsequent stages.
+At the foundation milestone these stages remained outstanding. All five stages are now implemented; final validation limits are listed below.
 
 ## Pull requests
 
-Pending publication.
+- PR 1: https://github.com/jundayang/prototype.ai_inference/pull/1
+- PR 2: https://github.com/jundayang/prototype.ai_inference/pull/2
+- PR 3: https://github.com/jundayang/prototype.ai_inference/pull/3
+- PR 4: https://github.com/jundayang/prototype.ai_inference/pull/4
+- PR 5: https://github.com/jundayang/prototype.ai_inference/pull/5
 
 Foundation verification: `cargo fmt --all` and `cargo test --workspace` passed (3 tests). Compiler reports rustls API deprecations and dependencies reserved for later stages; these are not test failures.
 
@@ -60,3 +64,37 @@ Corrective change to PR 2 on the scheduler branch: bound simultaneous body buffe
 - Shutdown tokens stop new/queued admission and cancel pending dispatch/streams at the drain deadline. The executable handles Ctrl-C; Unix termination signal coverage follows final validation.
 - `cargo fmt --all`; `cargo test --workspace`: 17 tests passed, including retry/no-replay, accepted timeout, stale fallback, retained circuits, trial recovery and shutdown cancellation.
 - PR 3: https://github.com/jundayang/prototype.ai_inference/pull/3 (draft, exp/02-proxy ← exp/03-scheduler verified).
+
+## Validation milestone (in progress)
+
+- Added one RAII completion record per inference request, bounded tier/outcome metrics, routing/queue/TTFT/first-data/end-to-end histograms, worker gauges and a Prometheus text endpoint. Queue observations include cancellation and expiry. Default executable logging is structured JSON at info level.
+- Added real HTTPS-edge tests for contract validation, metrics, queued/pre-first-data/mid-stream disconnects, and untrusted client certificates. TLS servers now require TLS 1.3. Rustls uses an explicit ring provider; its lack-of-post-quantum deprecation is narrowly acknowledged in source.
+- SIGTERM now initiates drain, as does Ctrl-C.
+- `cargo test --workspace`: 22 passed, one opt-in benchmark ignored. `cargo clippy --workspace --all-targets -- -D warnings`: passed. Formatting passed.
+- Initial benchmark fixture used independent CAs for short/long workers, so long-worker mTLS errors polluted saturation measurements. Discarded that run; corrected the fixture to share a CA, assert only 200/429 outcomes, and assert long-worker dispatch. No measurements from that faulty saturation run are used as final evidence.
+- PR 4: https://github.com/jundayang/prototype.ai_inference/pull/4 (draft, exp/03-scheduler ← exp/04-resilience verified).
+
+Corrective resilience commit on PR 5 (no published history rewritten): preserve circuit identities across worker removal/readdition with a bounded 4096-identity lifetime registry; use monotonic cooldown time and generation-aware trial success; validate configuration bounds; cancel at the drain deadline, then allow a configurable 100 ms default response/telemetry flush before forced connection closure. A real router process receives SIGTERM during accepted pre-data work, returns 503, exits successfully and releases the worker. Added no-replay coverage for accepted empty responses and actual critical/FIFO queue wakeup order. Snapshot identities are restricted to safe, bounded metric labels.
+
+Final specification audit: added independent per-tier active limits (128/256/384/512) and optional fixed one-second rate windows (disabled by default), validated sampling/token-limit fields and duplicate priority headers, and added atomic snapshot replacement stress coverage. Queue depth is now atomic so unqueued admission does not lock the queue. Routing histograms include all decision exits and exclude time asleep in the queue. `cargo test --locked --workspace`: 29 passed, one opt-in benchmark ignored. `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
+
+## Final measured evidence
+
+- Release benchmark passed: nine routing pool/concurrency combinations, worst observed p99 24.334 µs (< 1 ms target).
+- 256 streams (64 slow readers) completed; peak sampled active workers 200; 241.68 streams/s; sampled process RSS 28064 → 45888 KiB; single cancellation observed in 2.658 ms. These are local combined-process measurements, not production estimates.
+- Full per-tier completion/rejection counts and p50/p95/p99 admission, TTFT and end-to-end measurements are in `doc/benchmarks.json` and `doc/BENCHMARKS.md`. Raw data distinguishes simulated refresh indices from wall-clock measurements.
+- Remaining specification/validation limits: prototype weights/thresholds are fixed; optional top-M filtering is omitted; development CA trust substitutes for production SAN identity policy; monitor pressure is scenario-driven; metadata-only TTFT framing has unit coverage, while network workloads emit content immediately; no long soak, real GPU, cross-host or production large-response benchmark is claimed. Circuit identity count is deliberately bounded to 4096 for one process lifetime. Fixed-window rate limiting is optional, not a multi-tenant quota system.
+
+Final source checks before publication: `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace` passed (29 normal tests; benchmark explicitly run separately and passed). Tracked-file key/credential scan passed for 34 files. Feature-history scan passed for all implementation commits then present. All five local predecessor ancestry relationships verified; local main remains at the recorded starting commit. No private key/certificate files are tracked. CI workflow added for subsequent GitHub runs; local checks are the evidence reported here, not an assumed remote CI result.
+
+## Final stack publication
+
+All five PRs were created using GitHub CLI as drafts and verified OPEN with the required base/head branches and exact local head commits. Auto-merge is disabled. No merges, approvals, force-pushes, remote branch deletions, repository-setting changes or subagents were used. Remote and local main remain `0064e32c9cbe690b577bfcda400cf4d2a5277c20`. All implementation branches are published; none remain unpublished.
+
+1. https://github.com/jundayang/prototype.ai_inference/pull/1 — `main` ← `exp/01-foundation`
+2. https://github.com/jundayang/prototype.ai_inference/pull/2 — `exp/01-foundation` ← `exp/02-proxy`
+3. https://github.com/jundayang/prototype.ai_inference/pull/3 — `exp/02-proxy` ← `exp/03-scheduler`
+4. https://github.com/jundayang/prototype.ai_inference/pull/4 — `exp/03-scheduler` ← `exp/04-resilience`
+5. https://github.com/jundayang/prototype.ai_inference/pull/5 — `exp/04-resilience` ← `exp/05-validation`
+
+GitHub check observation at initial final-stack verification: PRs 1–4 had no check runs; PR 5's new Rust validation jobs were in progress. Local verification is complete; no remote CI success is inferred from that observation. This final documentation update records the published URLs and does not alter implementation behavior.

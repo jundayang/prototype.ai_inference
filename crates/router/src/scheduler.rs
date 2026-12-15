@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -70,6 +70,7 @@ pub fn choose(pool: &Pool, priority: Priority, seed: u64, excluded: &[String]) -
 #[derive(Default)]
 pub struct WaitQueue {
     next: AtomicU64,
+    depth: AtomicUsize,
     entries: Mutex<BTreeMap<(std::cmp::Reverse<Priority>, u64), ()>>,
     pub changed: Notify,
 }
@@ -88,13 +89,22 @@ impl WaitQueue {
             self.next.fetch_add(1, Ordering::Relaxed),
         );
         entries.insert(key, ());
+        self.depth.fetch_add(1, Ordering::Release);
         Some(Ticket {
             queue: self.clone(),
             key,
         })
     }
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.depth.load(Ordering::Acquire)
+    }
+    pub fn depth(&self, priority: Priority) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(p, _)| p.0 == priority)
+            .count()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -113,13 +123,37 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.queue.entries.lock().unwrap().remove(&self.key);
+        self.queue.depth.fetch_sub(1, Ordering::Release);
         self.queue.changed.notify_waiters();
+    }
+}
+struct DecisionTimer {
+    metrics: Arc<crate::telemetry::Metrics>,
+    started: std::time::Instant,
+}
+impl Drop for DecisionTimer {
+    fn drop(&mut self) {
+        self.metrics
+            .routing
+            .observe(self.started.elapsed().as_micros() as u64);
+    }
+}
+struct QueueObservation {
+    metrics: Arc<crate::telemetry::Metrics>,
+    priority: Priority,
+    started: std::time::Instant,
+}
+impl Drop for QueueObservation {
+    fn drop(&mut self) {
+        self.metrics.queue[self.priority as usize]
+            .observe(self.started.elapsed().as_micros() as u64);
     }
 }
 pub struct Admission {
     pub pool: Arc<Pool>,
     pub index: usize,
     pub permit: OwnedSemaphorePermit,
+    pub tier_permit: OwnedSemaphorePermit,
     pub lease: crate::circuit::Lease,
 }
 impl App {
@@ -131,7 +165,15 @@ impl App {
         use axum::http::StatusCode as S;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.config.queue_ms);
         let mut ticket: Option<Ticket> = None;
+        let mut _queue_observation = None;
         loop {
+            let decision_timer = DecisionTimer {
+                metrics: self.store.metrics.clone(),
+                started: std::time::Instant::now(),
+            };
+            if ticket.is_some() && tokio::time::Instant::now() >= deadline {
+                return Err((S::TOO_MANY_REQUESTS, "queue_expired"));
+            }
             if self.draining.is_cancelled() {
                 return Err((S::SERVICE_UNAVAILABLE, "shutting_down"));
             }
@@ -142,6 +184,9 @@ impl App {
                 .ok_or((S::SERVICE_UNAVAILABLE, "state_unavailable"))?;
             let stale = (chrono::Utc::now() - pool.updated_at).num_milliseconds()
                 > self.config.stale_ms as i64;
+            if self.store.stale.swap(stale, Ordering::Relaxed) != stale {
+                tracing::info!(stale, "snapshot freshness changed");
+            }
             if stale && !self.config.stale_fallback {
                 return Err((S::SERVICE_UNAVAILABLE, "state_stale"));
             }
@@ -174,31 +219,45 @@ impl App {
             } else {
                 choose(&pool, priority, seed, &excluded)
             };
+
+            if stale {
+                self.store
+                    .metrics
+                    .stale_fallback
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if decision == Decision::Unavailable {
                 return Err((S::SERVICE_UNAVAILABLE, "no_workers"));
             }
             if ticket
                 .as_ref()
                 .map_or_else(|| self.queue.is_empty(), Ticket::first)
+                && let Decision::Worker(index) = decision
+                && let Ok(permit) = self.active.clone().try_acquire_owned()
+                && let Ok(tier_permit) = self.tier_active[priority as usize]
+                    .clone()
+                    .try_acquire_owned()
             {
-                if let Decision::Worker(index) = decision {
-                    if let Ok(permit) = self.active.clone().try_acquire_owned() {
-                        if let Some(lease) = pool.circuits[index].acquire() {
-                            return Ok(Admission {
-                                pool,
-                                index,
-                                permit,
-                                lease,
-                            });
-                        }
-                        continue;
-                    }
+                if let Some(lease) = pool.circuits[index].acquire() {
+                    return Ok(Admission {
+                        pool,
+                        index,
+                        permit,
+                        tier_permit,
+                        lease,
+                    });
                 }
+                continue;
             }
             if priority < Priority::High {
                 return Err((S::TOO_MANY_REQUESTS, "capacity"));
             }
             if ticket.is_none() {
+                _queue_observation = Some(QueueObservation {
+                    metrics: self.store.metrics.clone(),
+                    priority,
+                    started: std::time::Instant::now(),
+                });
                 ticket = Some(
                     self.queue
                         .enter(priority, self.config.max_queue)
@@ -206,6 +265,7 @@ impl App {
                 );
                 continue;
             }
+            drop(decision_timer);
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => return Err((S::TOO_MANY_REQUESTS,"queue_expired")),
                 _ = self.store.changed.notified() => {},

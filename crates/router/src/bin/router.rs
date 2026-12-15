@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .json()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .init();
     let config = Config::load(
         std::env::args()
@@ -30,18 +32,35 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = handle.clone();
     let lifecycle = state.clone();
     let drain_ms = config.drain_ms;
+    let flush_ms = config.shutdown_flush_ms;
     tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler");
+            tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=terminate.recv()=>{} }
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        tracing::info!(drain_ms, "shutdown draining");
         lifecycle.draining.cancel();
         lifecycle.store.changed.notify_waiters();
-        shutdown.graceful_shutdown(Some(std::time::Duration::from_millis(drain_ms)));
+        shutdown.graceful_shutdown(None);
         tokio::time::sleep(std::time::Duration::from_millis(drain_ms)).await;
         lifecycle.abort.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(flush_ms)).await;
+        shutdown.shutdown();
+        tracing::info!(
+            active = lifecycle.config.max_active - lifecycle.active.available_permits(),
+            "shutdown deadline reached"
+        );
     });
     axum_server::bind_rustls(config.listen.parse::<std::net::SocketAddr>()?, tls)
         .handle(handle)
         .serve(app(state).into_make_service())
         .await?;
+    tracing::info!("shutdown server drained");
     stop.cancel();
     reader.await?;
     Ok(())

@@ -12,7 +12,11 @@ pub struct Pool {
 impl Pool {
     pub fn new(snapshot: Snapshot) -> Self {
         let scores = snapshot.workers.iter().map(|w| w.score()).collect();
-        let circuits = snapshot.workers.iter().map(|_| Arc::default()).collect();
+        let circuits = snapshot
+            .workers
+            .iter()
+            .map(|w| Arc::new(crate::circuit::Circuit::new(w.worker_id.clone())))
+            .collect();
         Self {
             snapshot,
             scores,
@@ -31,23 +35,29 @@ impl std::ops::Deref for Pool {
 pub struct Store {
     pub current: ArcSwapOption<Pool>,
     pub changed: Notify,
+    pub metrics: Arc<crate::telemetry::Metrics>,
+    pub stale: std::sync::atomic::AtomicBool,
+    identities: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::circuit::Circuit>>>,
 }
 impl Store {
-    pub fn publish(&self, snapshot: Snapshot) {
+    /// Preserve circuit identity even across removal/readdition. Bound lifetime identities.
+    pub fn publish(&self, snapshot: Snapshot) -> bool {
+        let mut identities = self.identities.lock().unwrap();
+        let new = snapshot
+            .workers
+            .iter()
+            .filter(|w| !identities.contains_key(&w.worker_id))
+            .count();
+        if identities.len() + new > 4096 {
+            return false;
+        }
         let mut pool = Pool::new(snapshot);
-        if let Some(old) = self.current.load_full() {
-            for (i, w) in pool.snapshot.workers.iter().enumerate() {
-                if let Some(j) = old
-                    .workers
-                    .iter()
-                    .position(|prior| prior.worker_id == w.worker_id)
-                {
-                    pool.circuits[i] = old.circuits[j].clone();
-                }
-            }
+        for (i, w) in pool.snapshot.workers.iter().enumerate() {
+            pool.circuits[i] = identities.entry(w.worker_id.clone()).or_default().clone();
         }
         self.current.store(Some(Arc::new(pool)));
         self.changed.notify_waiters();
+        true
     }
     pub async fn run(self: Arc<Self>, path: String, poll_ms: u64, stop: CancellationToken) {
         let mut interval = tokio::time::interval(Duration::from_millis(poll_ms));
@@ -67,12 +77,15 @@ impl Store {
                         "snapshot moved backward"
                     );
                 }
-                self.publish(snapshot);
+                anyhow::ensure!(self.publish(snapshot), "worker identity limit exceeded");
                 last_bytes = bytes;
                 Ok(())
             }
             .await;
             if let Err(error) = result {
+                self.metrics
+                    .refresh_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(%error, "snapshot refresh failed");
             }
         }
