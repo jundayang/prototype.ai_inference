@@ -188,3 +188,95 @@ async fn unrelated_ca_cannot_authenticate_to_worker() {
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn executable_sigterm_preserves_pending_503_and_exits() {
+    let h = Harness::new(MockState {
+        config: MockConfig {
+            first_token_ms: 2000,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut config = (*h.state.config).clone();
+    config.listen = address.to_string();
+    config.drain_ms = 20;
+    config.shutdown_flush_ms = 100;
+    config.snapshot_path = h
+        .certs
+        .path()
+        .join("snapshot.json")
+        .to_str()
+        .unwrap()
+        .into();
+    h.state
+        .store
+        .current
+        .load_full()
+        .unwrap()
+        .snapshot
+        .publish(std::path::Path::new(&config.snapshot_path))
+        .await
+        .unwrap();
+    let path = h.certs.path().join("config.json");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_router"))
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&std::fs::read(&config.ca).unwrap()).unwrap(),
+        )
+        .build()
+        .unwrap();
+    let base = format!("https://localhost:{}", address.port());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if client.get(format!("{base}/metrics")).send().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = tokio::spawn(
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-priority", "normal")
+            .json(&payload())
+            .send(),
+    );
+    wait_until(|| h.mock.active.load(Ordering::Relaxed) == 1).await;
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &child.id().unwrap().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let response = tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    wait_until(|| h.mock.active.load(Ordering::Relaxed) == 0).await;
+}

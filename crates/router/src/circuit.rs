@@ -3,16 +3,15 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 #[derive(Default)]
 pub struct Circuit {
+    worker_id: String,
     failures: AtomicU32,
     until: AtomicU64,
     probe: AtomicBool,
@@ -20,9 +19,16 @@ pub struct Circuit {
 pub struct Lease {
     circuit: Arc<Circuit>,
     trial: bool,
+    generation: u64,
     reported: bool,
 }
 impl Circuit {
+    pub fn new(worker_id: String) -> Self {
+        Self {
+            worker_id,
+            ..Self::default()
+        }
+    }
     pub fn available(&self) -> bool {
         let until = self.until.load(Ordering::Acquire);
         until == 0 || (until <= now_ms() && !self.probe.load(Ordering::Acquire))
@@ -42,6 +48,7 @@ impl Circuit {
         Some(Lease {
             circuit: self.clone(),
             trial,
+            generation: until,
             reported: false,
         })
     }
@@ -51,14 +58,18 @@ impl Circuit {
 }
 impl Lease {
     pub fn success(&mut self) {
-        if self.trial || !self.circuit.is_open() {
-            self.circuit.failures.store(0, Ordering::Release);
-            if self.trial {
-                self.circuit.until.store(0, Ordering::Release);
-            }
-        }
         if self.trial {
-            tracing::info!("circuit recovered");
+            if self
+                .circuit
+                .until
+                .compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.circuit.failures.store(0, Ordering::Release);
+                tracing::info!(worker=%self.circuit.worker_id,"circuit recovered");
+            }
+        } else if !self.circuit.is_open() {
+            self.circuit.failures.store(0, Ordering::Release);
         }
         self.reported = true;
         if self.trial {
@@ -69,8 +80,8 @@ impl Lease {
         if self.trial || self.circuit.failures.fetch_add(1, Ordering::AcqRel) + 1 >= threshold {
             self.circuit
                 .until
-                .store(now_ms().saturating_add(cooldown_ms), Ordering::Release);
-            tracing::warn!("circuit opened");
+                .fetch_max(now_ms().saturating_add(cooldown_ms), Ordering::AcqRel);
+            tracing::warn!(worker=%self.circuit.worker_id,"circuit opened");
         }
         self.reported = true;
         if self.trial {

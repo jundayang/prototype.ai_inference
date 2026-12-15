@@ -44,10 +44,16 @@ impl Snapshot {
             self.updated_at <= Utc::now() + chrono::Duration::seconds(1),
             "future timestamp"
         );
+        anyhow::ensure!(self.workers.len() <= 4096, "worker limit exceeded");
         let mut ids = HashSet::new();
         for w in &self.workers {
             anyhow::ensure!(
-                !w.worker_id.is_empty() && ids.insert(&w.worker_id),
+                !w.worker_id.is_empty()
+                    && w.worker_id.len() <= 64
+                    && w.worker_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    && ids.insert(&w.worker_id),
                 "duplicate or empty worker ID"
             );
             let url = reqwest::Url::parse(&w.endpoint)?;

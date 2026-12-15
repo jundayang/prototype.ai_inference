@@ -32,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = handle.clone();
     let lifecycle = state.clone();
     let drain_ms = config.drain_ms;
+    let flush_ms = config.shutdown_flush_ms;
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -45,9 +46,11 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(drain_ms, "shutdown draining");
         lifecycle.draining.cancel();
         lifecycle.store.changed.notify_waiters();
-        shutdown.graceful_shutdown(Some(std::time::Duration::from_millis(drain_ms)));
+        shutdown.graceful_shutdown(None);
         tokio::time::sleep(std::time::Duration::from_millis(drain_ms)).await;
         lifecycle.abort.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(flush_ms)).await;
+        shutdown.shutdown();
         tracing::info!(
             active = lifecycle.config.max_active - lifecycle.active.available_permits(),
             "shutdown deadline reached"
@@ -57,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         .handle(handle)
         .serve(app(state).into_make_service())
         .await?;
+    tracing::info!("shutdown server drained");
     stop.cancel();
     reader.await?;
     Ok(())
