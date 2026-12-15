@@ -1,0 +1,45 @@
+use crate::snapshot::Snapshot;
+use arc_swap::ArcSwapOption;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+pub struct Store {
+    pub current: ArcSwapOption<Snapshot>,
+    pub changed: Notify,
+}
+impl Store {
+    pub fn publish(&self, snapshot: Snapshot) {
+        self.current.store(Some(Arc::new(snapshot)));
+        self.changed.notify_waiters();
+    }
+    pub async fn run(self: Arc<Self>, path: String, poll_ms: u64, stop: CancellationToken) {
+        let mut interval = tokio::time::interval(Duration::from_millis(poll_ms));
+        let mut last_bytes = Vec::new();
+        loop {
+            tokio::select! { _ = stop.cancelled() => break, _ = interval.tick() => {} }
+            let result = async {
+                let bytes = tokio::fs::read(&path).await?;
+                if bytes == last_bytes {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+                snapshot.validate()?;
+                if let Some(current) = self.current.load_full() {
+                    anyhow::ensure!(
+                        snapshot.updated_at >= current.updated_at,
+                        "snapshot moved backward"
+                    );
+                }
+                self.publish(snapshot);
+                last_bytes = bytes;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "snapshot refresh failed");
+            }
+        }
+    }
+}
