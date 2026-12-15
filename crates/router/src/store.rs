@@ -31,6 +31,8 @@ impl std::ops::Deref for Pool {
 pub struct Store {
     pub current: ArcSwapOption<Pool>,
     pub changed: Notify,
+    pub metrics: Arc<crate::telemetry::Metrics>,
+    pub stale: std::sync::atomic::AtomicBool,
 }
 impl Store {
     pub fn publish(&self, snapshot: Snapshot) {
@@ -73,6 +75,9 @@ impl Store {
             }
             .await;
             if let Err(error) = result {
+                self.metrics
+                    .refresh_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(%error, "snapshot refresh failed");
             }
         }

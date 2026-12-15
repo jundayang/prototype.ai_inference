@@ -6,4 +6,5 @@ pub mod scheduler;
 pub mod snapshot;
 pub mod sse;
 pub mod store;
+pub mod telemetry;
 pub mod tls;

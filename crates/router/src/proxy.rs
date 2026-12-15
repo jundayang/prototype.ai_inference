@@ -5,7 +5,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,15 @@ impl App {
 pub fn app(state: App) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(handle))
+        .route(
+            "/metrics",
+            get(|State(s): State<App>| async move {
+                (
+                    [("content-type", "text/plain; version=0.0.4")],
+                    crate::telemetry::render(&s),
+                )
+            }),
+        )
         .with_state(state)
 }
 pub fn error(status: StatusCode, code: &str, id: &str) -> Response {
@@ -146,12 +155,18 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
         .and_then(|s| uuid::Uuid::parse_str(s).ok())
         .unwrap_or_else(uuid::Uuid::new_v4)
         .to_string();
+    let mut record = crate::telemetry::Record::new(id.clone(), state.store.metrics.clone());
+    record.priority = request
+        .headers()
+        .get("x-priority")
+        .and_then(|h| h.to_str().ok())
+        .and_then(Priority::parse);
     if state.draining.is_cancelled() {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", &id);
+        return record.error(StatusCode::SERVICE_UNAVAILABLE, "shutting_down");
     }
     let _ingress = match state.ingress.clone().try_acquire_owned() {
         Ok(p) => p,
-        Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "ingress_limit", &id),
+        Err(_) => return record.error(StatusCode::TOO_MANY_REQUESTS, "ingress_limit"),
     };
     let (parts, body) = request.into_parts();
     let bytes = match tokio::time::timeout(
@@ -161,22 +176,32 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
     .await
     {
         Ok(Ok(b)) => b,
-        Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", &id),
-        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "ingress_timeout", &id),
+        Ok(Err(_)) => return record.error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+        Err(_) => return record.error(StatusCode::REQUEST_TIMEOUT, "ingress_timeout"),
     };
     let (priority, value) = match validate(&parts.headers, &bytes, &state.config) {
         Ok(v) => v,
-        Err((s, c)) => return error(s, c, &id),
+        Err((s, c)) => return record.error(s, c),
     };
+    record.priority = Some(priority);
+    let queue_started = std::time::Instant::now();
+    record.queue_started = Some(queue_started);
     let mut attempted = Vec::new();
     let mut admission = match state.admit(priority, &attempted).await {
         Ok(a) => a,
-        Err((s, c)) => return error(s, c, &id),
+        Err((s, c)) => return record.error(s, c),
     };
+    record.queue_us = queue_started.elapsed().as_micros() as u64;
+    record.queue_started = None;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(state.config.first_chunk_ms);
     let (first, mut stream, mut tracker) = loop {
         let worker = &admission.pool.workers[admission.index];
         attempted.push(worker.worker_id.clone());
+        record.worker = Some(worker.worker_id.clone());
+        record.score = Some(admission.pool.scores[admission.index]);
+        record.snapshot_age_ms =
+            Some((chrono::Utc::now() - admission.pool.updated_at).num_milliseconds());
+        record.attempts = attempted.len();
         let upstream = async {
             let response = state
                 .client
@@ -215,7 +240,7 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
             Err(("upstream_empty", false))
         };
         let result = tokio::select! {
-            _=state.abort.cancelled()=>return error(StatusCode::SERVICE_UNAVAILABLE,"shutting_down",&id),
+            _=state.abort.cancelled()=>return record.error(StatusCode::SERVICE_UNAVAILABLE,"shutting_down"),
             result=tokio::time::timeout_at(deadline,upstream)=>result,
         };
         match result {
@@ -225,7 +250,7 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
                     state.config.circuit_failures,
                     state.config.circuit_cooldown_ms,
                 );
-                return error(StatusCode::GATEWAY_TIMEOUT, "first_chunk_timeout", &id);
+                return record.error(StatusCode::GATEWAY_TIMEOUT, "first_chunk_timeout");
             }
             Ok(Err((code, retryable))) => {
                 admission.lease.failure(
@@ -236,9 +261,14 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
                     || attempted.len() > state.config.max_retries
                     || state.draining.is_cancelled()
                 {
-                    return error(StatusCode::BAD_GATEWAY, code, &id);
+                    return record.error(StatusCode::BAD_GATEWAY, code);
                 }
                 drop(admission);
+                state
+                    .store
+                    .metrics
+                    .retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::info!(request_id=%id,attempt=attempted.len(),"retry connection failure");
                 admission = match tokio::time::timeout_at(
                     deadline,
@@ -247,28 +277,32 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
                 .await
                 {
                     Ok(Ok(a)) => a,
-                    Ok(Err(_)) => return error(StatusCode::BAD_GATEWAY, "retry_unavailable", &id),
+                    Ok(Err(_)) => {
+                        return record.error(StatusCode::BAD_GATEWAY, "retry_unavailable");
+                    }
                     Err(_) => {
-                        return error(StatusCode::GATEWAY_TIMEOUT, "first_chunk_timeout", &id);
+                        return record.error(StatusCode::GATEWAY_TIMEOUT, "first_chunk_timeout");
                     }
                 };
             }
         }
     };
+    record.first_data(tracker.token);
     let body = Body::from_stream(async_stream::stream! {
         let _permit=admission.permit; let mut lease=admission.lease;
-        if tracker.done { lease.success(); }
+        if tracker.done { lease.success(); record.finish(0); }
         yield Ok::<_,std::io::Error>(first);
         if tracker.done { return; }
         loop {
-            let chunk=tokio::select! { _=state.abort.cancelled()=>return, chunk=stream.next()=>chunk };
+            let chunk=tokio::select! { _=state.abort.cancelled()=>{record.finish(7); return;}, chunk=stream.next()=>chunk };
             match chunk {
                 Some(Ok(b))=>{
-                    if tracker.feed(&b).is_err() { lease.failure(state.config.circuit_failures,state.config.circuit_cooldown_ms); yield Err(std::io::Error::other("invalid upstream SSE")); return; }
-                    if tracker.done { lease.success(); }
+                    if tracker.feed(&b).is_err() { record.finish(6); lease.failure(state.config.circuit_failures,state.config.circuit_cooldown_ms); yield Err(std::io::Error::other("invalid upstream SSE")); return; }
+                    if tracker.token { record.content(); }
+                    if tracker.done { lease.success(); record.finish(0); }
                     yield Ok(b); if tracker.done { return; }
                 }
-                _=>{ lease.failure(state.config.circuit_failures,state.config.circuit_cooldown_ms); yield Err(std::io::Error::other("upstream interrupted")); return; }
+                _=>{ record.finish(6); lease.failure(state.config.circuit_failures,state.config.circuit_cooldown_ms); yield Err(std::io::Error::other("upstream interrupted")); return; }
             }
         }
     });

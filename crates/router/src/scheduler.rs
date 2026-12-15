@@ -116,6 +116,17 @@ impl Drop for Ticket {
         self.queue.changed.notify_waiters();
     }
 }
+struct QueueObservation {
+    metrics: Arc<crate::telemetry::Metrics>,
+    priority: Priority,
+    started: std::time::Instant,
+}
+impl Drop for QueueObservation {
+    fn drop(&mut self) {
+        self.metrics.queue[self.priority as usize]
+            .observe(self.started.elapsed().as_micros() as u64);
+    }
+}
 pub struct Admission {
     pub pool: Arc<Pool>,
     pub index: usize,
@@ -131,7 +142,9 @@ impl App {
         use axum::http::StatusCode as S;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.config.queue_ms);
         let mut ticket: Option<Ticket> = None;
+        let mut _queue_observation = None;
         loop {
+            let decision_started = std::time::Instant::now();
             if self.draining.is_cancelled() {
                 return Err((S::SERVICE_UNAVAILABLE, "shutting_down"));
             }
@@ -142,6 +155,9 @@ impl App {
                 .ok_or((S::SERVICE_UNAVAILABLE, "state_unavailable"))?;
             let stale = (chrono::Utc::now() - pool.updated_at).num_milliseconds()
                 > self.config.stale_ms as i64;
+            if self.store.stale.swap(stale, Ordering::Relaxed) != stale {
+                tracing::info!(stale, "snapshot freshness changed");
+            }
             if stale && !self.config.stale_fallback {
                 return Err((S::SERVICE_UNAVAILABLE, "state_stale"));
             }
@@ -174,31 +190,44 @@ impl App {
             } else {
                 choose(&pool, priority, seed, &excluded)
             };
+            self.store
+                .metrics
+                .routing
+                .observe(decision_started.elapsed().as_micros() as u64);
+            if stale {
+                self.store
+                    .metrics
+                    .stale_fallback
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if decision == Decision::Unavailable {
                 return Err((S::SERVICE_UNAVAILABLE, "no_workers"));
             }
             if ticket
                 .as_ref()
                 .map_or_else(|| self.queue.is_empty(), Ticket::first)
+                && let Decision::Worker(index) = decision
+                && let Ok(permit) = self.active.clone().try_acquire_owned()
             {
-                if let Decision::Worker(index) = decision {
-                    if let Ok(permit) = self.active.clone().try_acquire_owned() {
-                        if let Some(lease) = pool.circuits[index].acquire() {
-                            return Ok(Admission {
-                                pool,
-                                index,
-                                permit,
-                                lease,
-                            });
-                        }
-                        continue;
-                    }
+                if let Some(lease) = pool.circuits[index].acquire() {
+                    return Ok(Admission {
+                        pool,
+                        index,
+                        permit,
+                        lease,
+                    });
                 }
+                continue;
             }
             if priority < Priority::High {
                 return Err((S::TOO_MANY_REQUESTS, "capacity"));
             }
             if ticket.is_none() {
+                _queue_observation = Some(QueueObservation {
+                    metrics: self.store.metrics.clone(),
+                    priority,
+                    started: std::time::Instant::now(),
+                });
                 ticket = Some(
                     self.queue
                         .enter(priority, self.config.max_queue)

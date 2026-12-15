@@ -60,3 +60,12 @@ Corrective change to PR 2 on the scheduler branch: bound simultaneous body buffe
 - Shutdown tokens stop new/queued admission and cancel pending dispatch/streams at the drain deadline. The executable handles Ctrl-C; Unix termination signal coverage follows final validation.
 - `cargo fmt --all`; `cargo test --workspace`: 17 tests passed, including retry/no-replay, accepted timeout, stale fallback, retained circuits, trial recovery and shutdown cancellation.
 - PR 3: https://github.com/jundayang/prototype.ai_inference/pull/3 (draft, exp/02-proxy ← exp/03-scheduler verified).
+
+## Validation milestone (in progress)
+
+- Added one RAII completion record per inference request, bounded tier/outcome metrics, routing/queue/TTFT/first-data/end-to-end histograms, worker gauges and a Prometheus text endpoint. Queue observations include cancellation and expiry. Default executable logging is structured JSON at info level.
+- Added real HTTPS-edge tests for contract validation, metrics, queued/pre-first-data/mid-stream disconnects, and untrusted client certificates. TLS servers now require TLS 1.3. Rustls uses an explicit ring provider; its lack-of-post-quantum deprecation is narrowly acknowledged in source.
+- SIGTERM now initiates drain, as does Ctrl-C.
+- `cargo test --workspace`: 22 passed, one opt-in benchmark ignored. `cargo clippy --workspace --all-targets -- -D warnings`: passed. Formatting passed.
+- Initial benchmark fixture used independent CAs for short/long workers, so long-worker mTLS errors polluted saturation measurements. Discarded that run; corrected the fixture to share a CA, assert only 200/429 outcomes, and assert long-worker dispatch. No measurements from that faulty saturation run are used as final evidence.
+- PR 4: https://github.com/jundayang/prototype.ai_inference/pull/4 (draft, exp/03-scheduler ← exp/04-resilience verified).
