@@ -40,3 +40,13 @@ Foundation verification: `cargo fmt --all` and `cargo test --workspace` passed (
 - Test harness initially hung because Tokio rejected a blocking std listener inside the spawned server. Corrected to nonblocking and added a startup timeout. No product behavior was changed for this harness correction.
 - Known interim limitation: first-chunk gating currently recognizes nonempty transport bytes; SSE event-aware validation and telemetry follow in resilience/validation.
 - PR 1: https://github.com/jundayang/prototype.ai_inference/pull/1 (draft, main ← exp/01-foundation verified).
+
+## Scheduler milestone
+
+- Scores precomputed at snapshot publication: GPU 0.3, max(KV, VRAM) 0.4, normalized estimated queue time 0.3. Queue normalization caps at 1000 ms. These are explicit prototype constants.
+- Resource-only pool admission and per-worker headroom at 0.7 / 0.9 / 1.0; seeded distinct sampling K=2/2/3/4 with randomized ties. No raw count influences worker scoring or saturation.
+- Urgent queue uses critical-first, FIFO-within-tier tickets, bounded depth/wait, and Drop removal on cancellation. Snapshot notifications wake waiters; a 5 ms fallback covers permit releases and missed notification races.
+- `cargo fmt --all`; `cargo test --workspace`: 11 tests passed, including deterministic distribution, threshold/health filtering, count independence, queue overflow/order, expiry and cancellation.
+- PR 2: https://github.com/jundayang/prototype.ai_inference/pull/2 (draft, exp/01-foundation ← exp/02-proxy verified).
+
+Corrective change to PR 2 on the scheduler branch: bound simultaneous body buffering with an ingress semaphore sized to active + queued capacity. Previously each body had a size bound but the number of handlers buffering bodies was unbounded. The permit is acquired before reading and released after dispatch/rejection; active streams retain their separate permit.
