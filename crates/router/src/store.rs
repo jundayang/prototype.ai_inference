@@ -7,11 +7,17 @@ use tokio_util::sync::CancellationToken;
 pub struct Pool {
     pub snapshot: Snapshot,
     pub scores: Vec<f64>,
+    pub circuits: Vec<Arc<crate::circuit::Circuit>>,
 }
 impl Pool {
     pub fn new(snapshot: Snapshot) -> Self {
         let scores = snapshot.workers.iter().map(|w| w.score()).collect();
-        Self { snapshot, scores }
+        let circuits = snapshot.workers.iter().map(|_| Arc::default()).collect();
+        Self {
+            snapshot,
+            scores,
+            circuits,
+        }
     }
 }
 impl std::ops::Deref for Pool {
@@ -28,7 +34,19 @@ pub struct Store {
 }
 impl Store {
     pub fn publish(&self, snapshot: Snapshot) {
-        self.current.store(Some(Arc::new(Pool::new(snapshot))));
+        let mut pool = Pool::new(snapshot);
+        if let Some(old) = self.current.load_full() {
+            for (i, w) in pool.snapshot.workers.iter().enumerate() {
+                if let Some(j) = old
+                    .workers
+                    .iter()
+                    .position(|prior| prior.worker_id == w.worker_id)
+                {
+                    pool.circuits[i] = old.circuits[j].clone();
+                }
+            }
+        }
+        self.current.store(Some(Arc::new(pool)));
         self.changed.notify_waiters();
     }
     pub async fn run(self: Arc<Self>, path: String, poll_ms: u64, stop: CancellationToken) {

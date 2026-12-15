@@ -28,9 +28,15 @@ async fn main() -> anyhow::Result<()> {
     let tls = tls::server(&config.cert, &config.key, None).await?;
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();
+    let lifecycle = state.clone();
+    let drain_ms = config.drain_ms;
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
-        shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+        lifecycle.draining.cancel();
+        lifecycle.store.changed.notify_waiters();
+        shutdown.graceful_shutdown(Some(std::time::Duration::from_millis(drain_ms)));
+        tokio::time::sleep(std::time::Duration::from_millis(drain_ms)).await;
+        lifecycle.abort.cancel();
     });
     axum_server::bind_rustls(config.listen.parse::<std::net::SocketAddr>()?, tls)
         .handle(handle)

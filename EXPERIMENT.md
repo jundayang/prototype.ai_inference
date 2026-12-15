@@ -50,3 +50,13 @@ Foundation verification: `cargo fmt --all` and `cargo test --workspace` passed (
 - PR 2: https://github.com/jundayang/prototype.ai_inference/pull/2 (draft, exp/01-foundation ← exp/02-proxy verified).
 
 Corrective change to PR 2 on the scheduler branch: bound simultaneous body buffering with an ingress semaphore sized to active + queued capacity. Previously each body had a size bound but the number of handlers buffering bodies was unbounded. The permit is acquired before reading and released after dispatch/rejection; active streams retain their separate permit.
+
+## Resilience milestone
+
+- One shared first-data deadline spans dispatch and retries. Only reqwest connection-class errors are replayed; accepted/ambiguous errors, worker error statuses and post-data failures are not replayed. Previously attempted workers are excluded against the latest snapshot.
+- Per-worker atomic circuits persist across ordinary snapshot refreshes, allow one cooldown trial, and exclude client cancellation from failure accounting. Concurrent successful normal requests cannot clear a circuit opened by another failure.
+- Stale state defaults to 503; optional fallback uniformly samples last-known healthy workers without trusting stale resource values. This is equivalent to uniform P2C with equal fallback scores.
+- Bounded SSE event inspection handles split frames, metadata, content and DONE. HTTP 200 waits for a complete data event. Premature close yields an incomplete stream without synthetic DONE.
+- Shutdown tokens stop new/queued admission and cancel pending dispatch/streams at the drain deadline. The executable handles Ctrl-C; Unix termination signal coverage follows final validation.
+- `cargo fmt --all`; `cargo test --workspace`: 17 tests passed, including retry/no-replay, accepted timeout, stale fallback, retained circuits, trial recovery and shutdown cancellation.
+- PR 3: https://github.com/jundayang/prototype.ai_inference/pull/3 (draft, exp/02-proxy ← exp/03-scheduler verified).
