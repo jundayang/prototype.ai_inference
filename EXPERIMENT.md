@@ -20,15 +20,19 @@ Initial compile required an explicit SocketAddr type for axum-server 0.8. Certif
 
 ## Measurements
 
-No benchmarks run yet.
+Benchmarks were deferred until the final validation stage; see the final measured evidence below.
 
 ## Remaining gaps
 
-Proxy, scheduler, resilience and final telemetry/validation follow in subsequent stages.
+At the foundation milestone these stages remained outstanding. All five stages are now implemented; final validation limits are listed below.
 
 ## Pull requests
 
-Pending publication.
+- PR 1: https://github.com/jundayang/prototype.ai_inference/pull/1
+- PR 2: https://github.com/jundayang/prototype.ai_inference/pull/2
+- PR 3: https://github.com/jundayang/prototype.ai_inference/pull/3
+- PR 4: https://github.com/jundayang/prototype.ai_inference/pull/4
+- PR 5: https://github.com/jundayang/prototype.ai_inference/pull/5
 
 Foundation verification: `cargo fmt --all` and `cargo test --workspace` passed (3 tests). Compiler reports rustls API deprecations and dependencies reserved for later stages; these are not test failures.
 
@@ -82,3 +86,15 @@ Final specification audit: added independent per-tier active limits (128/256/384
 - Remaining specification/validation limits: prototype weights/thresholds are fixed; optional top-M filtering is omitted; development CA trust substitutes for production SAN identity policy; monitor pressure is scenario-driven; metadata-only TTFT framing has unit coverage, while network workloads emit content immediately; no long soak, real GPU, cross-host or production large-response benchmark is claimed. Circuit identity count is deliberately bounded to 4096 for one process lifetime. Fixed-window rate limiting is optional, not a multi-tenant quota system.
 
 Final source checks before publication: `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace` passed (29 normal tests; benchmark explicitly run separately and passed). Tracked-file key/credential scan passed for 34 files. Feature-history scan passed for all implementation commits then present. All five local predecessor ancestry relationships verified; local main remains at the recorded starting commit. No private key/certificate files are tracked. CI workflow added for subsequent GitHub runs; local checks are the evidence reported here, not an assumed remote CI result.
+
+## Final stack publication
+
+All five PRs were created using GitHub CLI as drafts and verified OPEN with the required base/head branches and exact local head commits. Auto-merge is disabled. No merges, approvals, force-pushes, remote branch deletions, repository-setting changes or subagents were used. Remote and local main remain `0064e32c9cbe690b577bfcda400cf4d2a5277c20`. All implementation branches are published; none remain unpublished.
+
+1. https://github.com/jundayang/prototype.ai_inference/pull/1 — `main` ← `exp/01-foundation`
+2. https://github.com/jundayang/prototype.ai_inference/pull/2 — `exp/01-foundation` ← `exp/02-proxy`
+3. https://github.com/jundayang/prototype.ai_inference/pull/3 — `exp/02-proxy` ← `exp/03-scheduler`
+4. https://github.com/jundayang/prototype.ai_inference/pull/4 — `exp/03-scheduler` ← `exp/04-resilience`
+5. https://github.com/jundayang/prototype.ai_inference/pull/5 — `exp/04-resilience` ← `exp/05-validation`
+
+GitHub check observation at initial final-stack verification: PRs 1–4 had no check runs; PR 5's new Rust validation jobs were in progress. Local verification is complete; no remote CI success is inferred from that observation. This final documentation update records the published URLs and does not alter implementation behavior.
