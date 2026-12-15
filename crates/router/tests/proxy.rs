@@ -95,3 +95,38 @@ async fn ingestion_retains_last_valid_and_updates() {
     stop.cancel();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn saturation_queue_expiry_and_cancellation() {
+    let mut h = Harness::new(MockState::default()).await;
+    Arc::make_mut(&mut h.state.config).queue_ms = 20;
+    let mut snapshot = h.state.store.current.load_full().unwrap().snapshot.clone();
+    snapshot.workers[0].gpu_utilization = 1.;
+    h.state.store.publish(snapshot);
+    let response = app(h.state.clone()).oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), 429);
+    let mut urgent = request();
+    urgent
+        .headers_mut()
+        .insert("x-priority", "critical".parse().unwrap());
+    let response = app(h.state.clone()).oneshot(urgent).await.unwrap();
+    assert_eq!(response.status(), 429);
+    assert_eq!(h.state.queue.len(), 0);
+    Arc::make_mut(&mut h.state.config).queue_ms = 10000;
+    let state = h.state.clone();
+    let task = tokio::spawn(async move {
+        state
+            .admit(inference_router::proxy::Priority::High, &[])
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while h.state.queue.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let _ = task.await;
+    assert_eq!(h.state.queue.len(), 0);
+}

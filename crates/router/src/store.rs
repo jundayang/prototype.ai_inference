@@ -4,14 +4,31 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+pub struct Pool {
+    pub snapshot: Snapshot,
+    pub scores: Vec<f64>,
+}
+impl Pool {
+    pub fn new(snapshot: Snapshot) -> Self {
+        let scores = snapshot.workers.iter().map(|w| w.score()).collect();
+        Self { snapshot, scores }
+    }
+}
+impl std::ops::Deref for Pool {
+    type Target = Snapshot;
+    fn deref(&self) -> &Snapshot {
+        &self.snapshot
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
-    pub current: ArcSwapOption<Snapshot>,
+    pub current: ArcSwapOption<Pool>,
     pub changed: Notify,
 }
 impl Store {
     pub fn publish(&self, snapshot: Snapshot) {
-        self.current.store(Some(Arc::new(snapshot)));
+        self.current.store(Some(Arc::new(Pool::new(snapshot))));
         self.changed.notify_waiters();
     }
     pub async fn run(self: Arc<Self>, path: String, poll_ms: u64, stop: CancellationToken) {

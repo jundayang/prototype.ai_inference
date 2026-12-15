@@ -1,4 +1,4 @@
-use crate::{config::Config, snapshot::Health, store::Store};
+use crate::{config::Config, store::Store};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -37,6 +37,8 @@ pub struct App {
     pub store: Arc<Store>,
     pub client: reqwest::Client,
     pub active: Arc<Semaphore>,
+    pub queue: Arc<crate::scheduler::WaitQueue>,
+    pub sequence: Arc<std::sync::atomic::AtomicU64>,
 }
 impl App {
     pub fn new(config: Config, store: Arc<Store>) -> anyhow::Result<Self> {
@@ -54,6 +56,8 @@ impl App {
             .build()?;
         Ok(Self {
             active: Arc::new(Semaphore::new(config.max_active)),
+            queue: Arc::default(),
+            sequence: Arc::default(),
             config: Arc::new(config),
             store,
             client,
@@ -147,31 +151,16 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
         Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", &id),
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "ingress_timeout", &id),
     };
-    let (_priority, value) = match validate(&parts.headers, &bytes, &state.config) {
+    let (priority, value) = match validate(&parts.headers, &bytes, &state.config) {
         Ok(v) => v,
         Err((s, c)) => return error(s, c, &id),
     };
-    let permit = match state.active.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "active_limit", &id),
+    let admission = match state.admit(priority, &[]).await {
+        Ok(a) => a,
+        Err((s, c)) => return error(s, c, &id),
     };
-    let snapshot = match state.store.current.load_full() {
-        Some(s)
-            if (chrono::Utc::now() - s.updated_at).num_milliseconds()
-                <= state.config.stale_ms as i64 =>
-        {
-            s
-        }
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, "state_unavailable", &id),
-    };
-    let worker = match snapshot
-        .workers
-        .iter()
-        .find(|w| w.health == Health::Healthy)
-    {
-        Some(w) => w,
-        None => return error(StatusCode::SERVICE_UNAVAILABLE, "no_workers", &id),
-    };
+    let worker = &admission.pool.workers[admission.index];
+    let permit = admission.permit;
     let upstream = async {
         let response = state
             .client
