@@ -222,6 +222,28 @@ pub fn render(state: &App) -> String {
     ] {
         let _ = writeln!(out, "router_{name} {value}");
     }
+    for (index, priority) in [
+        Priority::Low,
+        Priority::Normal,
+        Priority::High,
+        Priority::Critical,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = writeln!(
+            out,
+            "router_queue_depth_by_tier{{tier=\"{}\"}} {}",
+            TIERS[index],
+            state.queue.depth(*priority)
+        );
+        let _ = writeln!(
+            out,
+            "router_active_by_tier{{tier=\"{}\"}} {}",
+            TIERS[index],
+            state.config.tier_active[index] - state.tier_active[index].available_permits()
+        );
+    }
     if let Some(pool) = state.store.current.load_full() {
         let _ = writeln!(
             out,
@@ -231,6 +253,15 @@ pub fn render(state: &App) -> String {
                 .max(0) as f64
                 / 1000.
         );
+        let eligible = pool
+            .workers
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| {
+                w.health == crate::snapshot::Health::Healthy && pool.circuits[*i].available()
+            })
+            .count();
+        let _ = writeln!(out, "router_eligible_workers {eligible}");
         for (i, w) in pool.workers.iter().enumerate() {
             let label = serde_json::to_string(&w.worker_id).unwrap();
             for (name, value) in [

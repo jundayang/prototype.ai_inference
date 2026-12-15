@@ -1,5 +1,6 @@
 pub mod circuit;
 pub mod config;
+pub mod limits;
 pub mod mock;
 pub mod proxy;
 pub mod scheduler;

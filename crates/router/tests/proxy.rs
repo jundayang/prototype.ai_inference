@@ -130,3 +130,81 @@ async fn saturation_queue_expiry_and_cancellation() {
     let _ = task.await;
     assert_eq!(h.state.queue.len(), 0);
 }
+
+#[tokio::test]
+async fn atomic_replacement_under_concurrent_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let store = Arc::new(Store::default());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let reader = tokio::spawn(
+        store
+            .clone()
+            .run(path.to_str().unwrap().into(), 1, stop.clone()),
+    );
+    let mut snapshot: inference_router::snapshot::Snapshot =
+        serde_json::from_str(include_str!("../../../config/pool.json")).unwrap();
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for _ in 0..1000 {
+                    if let Some(pool) = store.current.load_full() {
+                        assert_eq!(pool.scores.len(), pool.workers.len());
+                        assert_eq!(pool.scores[0], pool.workers[0].score());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    for i in 0..50 {
+        snapshot.updated_at = chrono::Utc::now();
+        snapshot.workers[0].gpu_utilization = i as f64 / 100.;
+        snapshot.publish(&path).await.unwrap();
+    }
+    for reader in readers {
+        reader.await.unwrap();
+    }
+    stop.cancel();
+    reader.await.unwrap();
+    assert!(store.current.load_full().is_some());
+}
+
+#[tokio::test]
+async fn tier_concurrency_and_optional_rate_limit() {
+    let mut h = Harness::new(MockState::default()).await;
+    h.state.tier_active = Arc::new(std::array::from_fn(|_| {
+        Arc::new(tokio::sync::Semaphore::new(1))
+    }));
+    let admission = h
+        .state
+        .admit(inference_router::proxy::Priority::Low, &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.state
+            .admit(inference_router::proxy::Priority::Low, &[])
+            .await,
+        Err((axum::http::StatusCode::TOO_MANY_REQUESTS, _))
+    ));
+    assert!(
+        h.state
+            .admit(inference_router::proxy::Priority::Critical, &[])
+            .await
+            .is_ok()
+    );
+    drop(admission);
+    Arc::make_mut(&mut h.state.config).tier_rps = [1; 4];
+    let response = app(h.state.clone()).oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    drop(response);
+    assert_eq!(
+        app(h.state.clone())
+            .oneshot(request())
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+}

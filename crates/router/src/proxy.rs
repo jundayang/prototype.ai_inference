@@ -37,6 +37,8 @@ pub struct App {
     pub store: Arc<Store>,
     pub client: reqwest::Client,
     pub active: Arc<Semaphore>,
+    pub tier_active: Arc<[Arc<Semaphore>; 4]>,
+    pub rates: Arc<[crate::limits::RateLimit; 4]>,
     pub queue: Arc<crate::scheduler::WaitQueue>,
     pub sequence: Arc<std::sync::atomic::AtomicU64>,
     pub ingress: Arc<Semaphore>,
@@ -49,6 +51,7 @@ impl App {
         crate::tls::install_provider();
         let client = reqwest::Client::builder()
             .https_only(true)
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
             .redirect(reqwest::redirect::Policy::none())
             .tls_built_in_root_certs(false)
             .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(&config.ca)?)?)
@@ -61,6 +64,8 @@ impl App {
             draining: Default::default(),
             abort: Default::default(),
             active: Arc::new(Semaphore::new(config.max_active)),
+            tier_active: Arc::new(config.tier_active.map(|n| Arc::new(Semaphore::new(n)))),
+            rates: Arc::new(std::array::from_fn(|_| Default::default())),
             ingress: Arc::new(Semaphore::new(config.max_active + config.max_queue)),
             queue: Arc::default(),
             sequence: Arc::default(),
@@ -100,6 +105,9 @@ fn validate(
     body: &[u8],
     config: &Config,
 ) -> Result<(Priority, serde_json::Value), (StatusCode, &'static str)> {
+    if headers.get_all("x-priority").iter().count() != 1 {
+        return Err((StatusCode::BAD_REQUEST, "invalid_priority"));
+    }
     let priority = headers
         .get("x-priority")
         .and_then(|s| s.to_str().ok())
@@ -144,6 +152,22 @@ fn validate(
     if value.get("stream").is_some_and(|v| v != true) {
         return Err((StatusCode::BAD_REQUEST, "stream_required"));
     }
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if value
+            .get(key)
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| n > 0))
+        {
+            return Err((StatusCode::BAD_REQUEST, "invalid_token_limit"));
+        }
+    }
+    for (key, max) in [("temperature", 2.0), ("top_p", 1.0)] {
+        if value.get(key).is_some_and(|v| {
+            !v.as_f64()
+                .is_some_and(|n| n.is_finite() && (0.0..=max).contains(&n))
+        }) {
+            return Err((StatusCode::BAD_REQUEST, "invalid_sampling"));
+        }
+    }
     value["stream"] = true.into();
     Ok((priority, value))
 }
@@ -169,11 +193,11 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
         Err(_) => return record.error(StatusCode::TOO_MANY_REQUESTS, "ingress_limit"),
     };
     let (parts, body) = request.into_parts();
-    let bytes = match tokio::time::timeout(
+    let read_body = tokio::time::timeout(
         Duration::from_millis(state.config.ingress_ms),
         to_bytes(body, state.config.max_body_bytes),
-    )
-    .await
+    );
+    let bytes = match tokio::select! { _=state.draining.cancelled()=>return record.error(StatusCode::SERVICE_UNAVAILABLE,"shutting_down"), result=read_body=>result }
     {
         Ok(Ok(b)) => b,
         Ok(Err(_)) => return record.error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
@@ -184,6 +208,9 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
         Err((s, c)) => return record.error(s, c),
     };
     record.priority = Some(priority);
+    if !state.rates[priority as usize].allow(state.config.tier_rps[priority as usize]) {
+        return record.error(StatusCode::TOO_MANY_REQUESTS, "rate_limit");
+    }
     let queue_started = std::time::Instant::now();
     record.queue_started = Some(queue_started);
     let mut attempted = Vec::new();
@@ -289,7 +316,7 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
     };
     record.first_data(tracker.token);
     let body = Body::from_stream(async_stream::stream! {
-        let _permit=admission.permit; let mut lease=admission.lease;
+        let _permit=admission.permit; let _tier_permit=admission.tier_permit; let mut lease=admission.lease;
         if tracker.done { lease.success(); record.finish(0); }
         yield Ok::<_,std::io::Error>(first);
         if tracker.done { return; }
