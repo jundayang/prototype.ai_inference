@@ -40,6 +40,8 @@ pub struct App {
     pub queue: Arc<crate::scheduler::WaitQueue>,
     pub sequence: Arc<std::sync::atomic::AtomicU64>,
     pub ingress: Arc<Semaphore>,
+    pub draining: tokio_util::sync::CancellationToken,
+    pub abort: tokio_util::sync::CancellationToken,
 }
 impl App {
     pub fn new(config: Config, store: Arc<Store>) -> anyhow::Result<Self> {
@@ -56,6 +58,8 @@ impl App {
             .connect_timeout(Duration::from_millis(config.first_chunk_ms))
             .build()?;
         Ok(Self {
+            draining: Default::default(),
+            abort: Default::default(),
             active: Arc::new(Semaphore::new(config.max_active)),
             ingress: Arc::new(Semaphore::new(config.max_active + config.max_queue)),
             queue: Arc::default(),
@@ -142,6 +146,9 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
         .and_then(|s| uuid::Uuid::parse_str(s).ok())
         .unwrap_or_else(uuid::Uuid::new_v4)
         .to_string();
+    if state.draining.is_cancelled() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", &id);
+    }
     let _ingress = match state.ingress.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "ingress_limit", &id),
@@ -161,54 +168,109 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
         Ok(v) => v,
         Err((s, c)) => return error(s, c, &id),
     };
-    let admission = match state.admit(priority, &[]).await {
+    let mut attempted = Vec::new();
+    let mut admission = match state.admit(priority, &attempted).await {
         Ok(a) => a,
         Err((s, c)) => return error(s, c, &id),
     };
-    let worker = &admission.pool.workers[admission.index];
-    let permit = admission.permit;
-    let upstream = async {
-        let response = state
-            .client
-            .post(format!(
-                "{}/v1/chat/completions",
-                worker.endpoint.trim_end_matches('/')
-            ))
-            .header("x-request-id", &id)
-            .json(&value)
-            .send()
-            .await
-            .map_err(|_| "dispatch_failed")?;
-        if !response.status().is_success()
-            || !response
-                .headers()
-                .get("content-type")
-                .and_then(|h| h.to_str().ok())
-                .is_some_and(|v| v.starts_with("text/event-stream"))
-        {
-            return Err("upstream_rejected");
-        }
-        let mut stream = response.bytes_stream();
-        loop {
-            match stream.next().await {
-                Some(Ok(b)) if !b.is_empty() => return Ok((b, stream)),
-                Some(Ok(_)) => {}
-                _ => return Err("upstream_empty"),
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(state.config.first_chunk_ms);
+    let (first, mut stream, mut tracker) = loop {
+        let worker = &admission.pool.workers[admission.index];
+        attempted.push(worker.worker_id.clone());
+        let upstream = async {
+            let response = state
+                .client
+                .post(format!(
+                    "{}/v1/chat/completions",
+                    worker.endpoint.trim_end_matches('/')
+                ))
+                .header("x-request-id", &id)
+                .json(&value)
+                .send()
+                .await
+                .map_err(|e| ("dispatch_failed", e.is_connect()))?;
+            if !response.status().is_success()
+                || !response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|v| v.starts_with("text/event-stream"))
+            {
+                return Err(("upstream_rejected", false));
+            }
+            let mut stream = response.bytes_stream();
+            let mut first = Vec::new();
+            let mut tracker = crate::sse::Tracker::default();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| ("upstream_interrupted", false))?;
+                if first.len() + chunk.len() > 65536 {
+                    return Err(("first_event_too_large", false));
+                }
+                tracker.feed(&chunk).map_err(|e| (e, false))?;
+                first.extend_from_slice(&chunk);
+                if tracker.saw_data {
+                    return Ok((bytes::Bytes::from(first), stream, tracker));
+                }
+            }
+            Err(("upstream_empty", false))
+        };
+        let result = tokio::select! {
+            _=state.abort.cancelled()=>return error(StatusCode::SERVICE_UNAVAILABLE,"shutting_down",&id),
+            result=tokio::time::timeout_at(deadline,upstream)=>result,
+        };
+        match result {
+            Ok(Ok(result)) => break result,
+            Err(_) => {
+                admission.lease.failure(
+                    state.config.circuit_failures,
+                    state.config.circuit_cooldown_ms,
+                );
+                return error(StatusCode::GATEWAY_TIMEOUT, "first_chunk_timeout", &id);
+            }
+            Ok(Err((code, retryable))) => {
+                admission.lease.failure(
+                    state.config.circuit_failures,
+                    state.config.circuit_cooldown_ms,
+                );
+                if !retryable
+                    || attempted.len() > state.config.max_retries
+                    || state.draining.is_cancelled()
+                {
+                    return error(StatusCode::BAD_GATEWAY, code, &id);
+                }
+                drop(admission);
+                tracing::info!(request_id=%id,attempt=attempted.len(),"retry connection failure");
+                admission = match tokio::time::timeout_at(
+                    deadline,
+                    state.admit(priority, &attempted),
+                )
+                .await
+                {
+                    Ok(Ok(a)) => a,
+                    Ok(Err(_)) => return error(StatusCode::BAD_GATEWAY, "retry_unavailable", &id),
+                    Err(_) => {
+                        return error(StatusCode::GATEWAY_TIMEOUT, "first_chunk_timeout", &id);
+                    }
+                };
             }
         }
     };
-    let (first, mut stream) =
-        match tokio::time::timeout(Duration::from_millis(state.config.first_chunk_ms), upstream)
-            .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(c)) => return error(StatusCode::BAD_GATEWAY, c, &id),
-            Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "first_chunk_timeout", &id),
-        };
     let body = Body::from_stream(async_stream::stream! {
-        let _permit = permit;
-        yield Ok::<_, std::io::Error>(first);
-        while let Some(chunk) = stream.next().await { match chunk { Ok(b) => yield Ok(b), Err(_) => { yield Err(std::io::Error::other("upstream interrupted")); break; } } }
+        let _permit=admission.permit; let mut lease=admission.lease;
+        if tracker.done { lease.success(); }
+        yield Ok::<_,std::io::Error>(first);
+        if tracker.done { return; }
+        loop {
+            let chunk=tokio::select! { _=state.abort.cancelled()=>return, chunk=stream.next()=>chunk };
+            match chunk {
+                Some(Ok(b))=>{
+                    if tracker.feed(&b).is_err() { lease.failure(state.config.circuit_failures,state.config.circuit_cooldown_ms); yield Err(std::io::Error::other("invalid upstream SSE")); return; }
+                    if tracker.done { lease.success(); }
+                    yield Ok(b); if tracker.done { return; }
+                }
+                _=>{ lease.failure(state.config.circuit_failures,state.config.circuit_cooldown_ms); yield Err(std::io::Error::other("upstream interrupted")); return; }
+            }
+        }
     });
     Response::builder()
         .header("content-type", "text/event-stream")

@@ -120,6 +120,7 @@ pub struct Admission {
     pub pool: Arc<Pool>,
     pub index: usize,
     pub permit: OwnedSemaphorePermit,
+    pub lease: crate::circuit::Lease,
 }
 impl App {
     pub async fn admit(
@@ -131,20 +132,48 @@ impl App {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.config.queue_ms);
         let mut ticket: Option<Ticket> = None;
         loop {
+            if self.draining.is_cancelled() {
+                return Err((S::SERVICE_UNAVAILABLE, "shutting_down"));
+            }
             let pool = self
                 .store
                 .current
                 .load_full()
-                .filter(|s| {
-                    (chrono::Utc::now() - s.updated_at).num_milliseconds()
-                        <= self.config.stale_ms as i64
-                })
                 .ok_or((S::SERVICE_UNAVAILABLE, "state_unavailable"))?;
+            let stale = (chrono::Utc::now() - pool.updated_at).num_milliseconds()
+                > self.config.stale_ms as i64;
+            if stale && !self.config.stale_fallback {
+                return Err((S::SERVICE_UNAVAILABLE, "state_stale"));
+            }
             let seed = self
                 .sequence
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(self.config.seed);
-            let decision = choose(&pool, priority, seed, excluded);
+            let mut excluded = excluded.to_vec();
+            for (i, w) in pool.workers.iter().enumerate() {
+                if !pool.circuits[i].available() {
+                    excluded.push(w.worker_id.clone());
+                }
+            }
+            let decision = if stale {
+                use rand::seq::IndexedRandom;
+                let candidates: Vec<usize> = pool
+                    .workers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        w.health == Health::Healthy && !excluded.contains(&w.worker_id)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                candidates
+                    .choose(&mut SmallRng::seed_from_u64(seed))
+                    .copied()
+                    .map(Decision::Worker)
+                    .unwrap_or(Decision::Unavailable)
+            } else {
+                choose(&pool, priority, seed, &excluded)
+            };
             if decision == Decision::Unavailable {
                 return Err((S::SERVICE_UNAVAILABLE, "no_workers"));
             }
@@ -154,11 +183,15 @@ impl App {
             {
                 if let Decision::Worker(index) = decision {
                     if let Ok(permit) = self.active.clone().try_acquire_owned() {
-                        return Ok(Admission {
-                            pool,
-                            index,
-                            permit,
-                        });
+                        if let Some(lease) = pool.circuits[index].acquire() {
+                            return Ok(Admission {
+                                pool,
+                                index,
+                                permit,
+                                lease,
+                            });
+                        }
+                        continue;
                     }
                 }
             }
@@ -176,6 +209,7 @@ impl App {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => return Err((S::TOO_MANY_REQUESTS,"queue_expired")),
                 _ = self.store.changed.notified() => {},
+                _ = self.draining.cancelled() => return Err((S::SERVICE_UNAVAILABLE,"shutting_down")),
                 _ = self.queue.changed.notified() => {},
                 _ = tokio::time::sleep(Duration::from_millis(5)) => {},
             }
