@@ -39,6 +39,7 @@ pub struct App {
     pub active: Arc<Semaphore>,
     pub queue: Arc<crate::scheduler::WaitQueue>,
     pub sequence: Arc<std::sync::atomic::AtomicU64>,
+    pub ingress: Arc<Semaphore>,
 }
 impl App {
     pub fn new(config: Config, store: Arc<Store>) -> anyhow::Result<Self> {
@@ -56,6 +57,7 @@ impl App {
             .build()?;
         Ok(Self {
             active: Arc::new(Semaphore::new(config.max_active)),
+            ingress: Arc::new(Semaphore::new(config.max_active + config.max_queue)),
             queue: Arc::default(),
             sequence: Arc::default(),
             config: Arc::new(config),
@@ -140,6 +142,10 @@ async fn handle(State(state): State<App>, request: Request) -> Response {
         .and_then(|s| uuid::Uuid::parse_str(s).ok())
         .unwrap_or_else(uuid::Uuid::new_v4)
         .to_string();
+    let _ingress = match state.ingress.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "ingress_limit", &id),
+    };
     let (parts, body) = request.into_parts();
     let bytes = match tokio::time::timeout(
         Duration::from_millis(state.config.ingress_ms),

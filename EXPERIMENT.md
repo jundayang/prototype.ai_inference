@@ -48,3 +48,5 @@ Foundation verification: `cargo fmt --all` and `cargo test --workspace` passed (
 - Urgent queue uses critical-first, FIFO-within-tier tickets, bounded depth/wait, and Drop removal on cancellation. Snapshot notifications wake waiters; a 5 ms fallback covers permit releases and missed notification races.
 - `cargo fmt --all`; `cargo test --workspace`: 11 tests passed, including deterministic distribution, threshold/health filtering, count independence, queue overflow/order, expiry and cancellation.
 - PR 2: https://github.com/jundayang/prototype.ai_inference/pull/2 (draft, exp/01-foundation ← exp/02-proxy verified).
+
+Corrective change to PR 2 on the scheduler branch: bound simultaneous body buffering with an ingress semaphore sized to active + queued capacity. Previously each body had a size bound but the number of handlers buffering bodies was unbounded. The permit is acquired before reading and released after dispatch/rejection; active streams retain their separate permit.
