@@ -31,3 +31,12 @@ Proxy, scheduler, resilience and final telemetry/validation follow in subsequent
 Pending publication.
 
 Foundation verification: `cargo fmt --all` and `cargo test --workspace` passed (3 tests). Compiler reports rustls API deprecations and dependencies reserved for later stages; these are not test failures.
+
+## Proxy milestone
+
+- TLS ingress, pooled mTLS egress, required priority/content-type/model/messages validation, optional bearer authentication and tier authorization, bounded bodies/active streams, first-chunk gating and direct streaming implemented.
+- Atomic snapshot reader retains last valid data on malformed/missing updates and rejects timestamp rollback.
+- `cargo fmt --all` and `cargo test --workspace`: 7 tests passed, including real mTLS, unauthenticated rejection, cancellation, complete SSE and 504 before first chunk.
+- Test harness initially hung because Tokio rejected a blocking std listener inside the spawned server. Corrected to nonblocking and added a startup timeout. No product behavior was changed for this harness correction.
+- Known interim limitation: first-chunk gating currently recognizes nonempty transport bytes; SSE event-aware validation and telemetry follow in resilience/validation.
+- PR 1: https://github.com/jundayang/prototype.ai_inference/pull/1 (draft, main ← exp/01-foundation verified).
